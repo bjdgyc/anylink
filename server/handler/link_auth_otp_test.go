@@ -57,6 +57,53 @@ func TestSessionStore(t *testing.T) {
 	ast.NotNil(err)
 }
 
+// TestSessionStoreKindIsolation 验证 SSO 会话与 OTP 待验证会话相互隔离，且消费后不可重放。
+// 该回归测试覆盖 OTP 绕过漏洞：OTP 待验证会话的 id 不能被当作 SSO token 兑换。
+func TestSessionStoreKindIsolation(t *testing.T) {
+	ast := assert.New(t)
+	store := NewSessionStore()
+
+	newSession := func(kind AuthSessionKind) *AuthSession {
+		return &AuthSession{
+			Kind:          kind,
+			ClientRequest: &ClientRequest{Auth: auth{Username: "test-user"}},
+			UserActLog:    &dbdata.UserActLog{Username: "test-user"},
+		}
+	}
+
+	// OTP 待验证会话与 SSO 会话使用不同的 id
+	otpID := "otp-pending-session"
+	ssoID := "sso-session"
+	store.SaveAuthSession(otpID, newSession(AuthSessionKindOTPPending))
+	store.SaveAuthSession(ssoID, newSession(AuthSessionKindSSO))
+
+	// 按类型读取：各自只能取到对应类型的会话
+	_, err := store.GetAuthSessionByKind(otpID, AuthSessionKindSSO)
+	ast.Error(err, "OTP 待验证会话不能被当作 SSO 会话读取")
+	_, err = store.GetAuthSessionByKind(ssoID, AuthSessionKindOTPPending)
+	ast.Error(err, "SSO 会话不能被当作 OTP 待验证会话读取")
+
+	otpSession, err := store.GetAuthSessionByKind(otpID, AuthSessionKindOTPPending)
+	ast.NoError(err)
+	ast.NotNil(otpSession)
+	ssoSession, err := store.GetAuthSessionByKind(ssoID, AuthSessionKindSSO)
+	ast.NoError(err)
+	ast.NotNil(ssoSession)
+
+	// 尝试用错误类型消费 OTP 会话：应失败且会话仍在
+	_, err = store.ConsumeAuthSession(otpID, AuthSessionKindSSO)
+	ast.Error(err)
+	_, err = store.GetAuthSessionByKind(otpID, AuthSessionKindOTPPending)
+	ast.NoError(err, "错误类型的消费不应删除会话")
+
+	// 正确消费 SSO 会话后不可再次消费（防重放）
+	consumed, err := store.ConsumeAuthSession(ssoID, AuthSessionKindSSO)
+	ast.NoError(err)
+	ast.NotNil(consumed)
+	_, err = store.ConsumeAuthSession(ssoID, AuthSessionKindSSO)
+	ast.Error(err, "SSO 会话消费一次后不应可重放")
+}
+
 func TestGenerateSessionID(t *testing.T) {
 	ast := assert.New(t)
 
@@ -144,6 +191,7 @@ func TestLinkAuthOtp(t *testing.T) {
 	// 创建测试会话
 	sessionID := "test-otp-session"
 	authSession := &AuthSession{
+		Kind: AuthSessionKindOTPPending,
 		ClientRequest: &ClientRequest{
 			Auth: auth{
 				Username:  username,

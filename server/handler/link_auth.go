@@ -211,10 +211,25 @@ func LinkAuth(w http.ResponseWriter, r *http.Request) {
 		if tokenBytes, err := base64.StdEncoding.DecodeString(cr.Auth.SsoToken); err == nil {
 			decodeToken = string(tokenBytes)
 		}
-		// 获取saml会话
-		samlSession, err := SessStore.GetAuthSession(decodeToken)
+		// 仅接受由企微 SSO 回调创建、且尚未消费的会话。
+		// 使用解码后的 token 作为存储键，并在取值时原子删除，防止重放。
+		samlSession, err := SessStore.ConsumeAuthSession(decodeToken, AuthSessionKindSSO)
 		if err != nil {
-			base.Error("会话不存在")
+			base.Error("SSO会话无效或已使用: ", err)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		// 校验会话中的用户组确实配置了企微认证，防止伪造或错误路由。
+		groupData := &dbdata.Group{}
+		if err := dbdata.One("Name", samlSession.ClientRequest.GroupSelect, groupData); err != nil {
+			base.Warn("SSO会话对应的用户组不存在")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		authType, ok := groupData.Auth["type"].(string)
+		if !ok || authType != "wxwork" {
+			base.Warn("SSO会话对应的用户组未启用企微认证")
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -234,8 +249,6 @@ func LinkAuth(w http.ResponseWriter, r *http.Request) {
 		dbdata.UserActLogIns.Add(*ua, userAgent)
 		// 创建会话
 		CreateSession(w, r, sessionData)
-		// 删除saml会话
-		SessStore.DeleteAuthSession(cr.Auth.SsoToken)
 		return
 	}
 
@@ -275,6 +288,7 @@ func LinkAuth(w http.ResponseWriter, r *http.Request) {
 			}
 
 			sessionData.ClientRequest.Auth.OtpSecret = v.OtpSecret
+			sessionData.Kind = AuthSessionKindOTPPending
 			SessStore.SaveAuthSession(sessionID, sessionData)
 
 			SetCookie(w, "auth-session-id", sessionID, 0)

@@ -58,6 +58,10 @@ func WXAuthCallback(w http.ResponseWriter, r *http.Request) {
 		base.Error("企微认证回调缺少参数")
 		return
 	}
+	if len(state) <= 32 {
+		base.Error("企微认证回调state参数无效")
+		return
+	}
 	groupname := state[32:]
 	// 获取企微配置
 	wxworkConfig, err := dbdata.GetAuthWework(groupname)
@@ -76,6 +80,7 @@ func WXAuthCallback(w http.ResponseWriter, r *http.Request) {
 
 	// 创建SAML会话 用于传递组名和用户名
 	samlSession := &AuthSession{
+		Kind: AuthSessionKindSSO,
 		ClientRequest: &ClientRequest{
 			GroupSelect: groupname,
 			Auth: auth{

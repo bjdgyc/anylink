@@ -22,10 +22,22 @@ var lockManager = admin.GetLockManager()
 
 // const maxOtpErrCount = 3
 
+// AuthSessionKind 标识临时会话的来源与用途，防止 SSO 会话与 OTP 待验证会话相互混用。
+type AuthSessionKind string
+
+const (
+	// AuthSessionKindSSO 表示由企业微信 SSO 回调创建、已完成 SSO 认证的会话。
+	AuthSessionKindSSO AuthSessionKind = "sso"
+	// AuthSessionKindOTPPending 表示仅通过第一因素、等待 OTP 第二因素验证的会话。
+	AuthSessionKindOTPPending AuthSessionKind = "otp-pending"
+)
+
 type AuthSession struct {
 	ClientRequest *ClientRequest
 	UserActLog    *dbdata.UserActLog
 	CreatedAt     time.Time
+	// Kind 区分会话用途：SSO 回调产生的会话不能被当作 OTP 会话兑换，反之亦然。
+	Kind AuthSessionKind
 	// OtpErrCount   atomic.Uint32 // otp错误次数
 }
 
@@ -49,6 +61,15 @@ func (s *SessionStore) SaveAuthSession(sessionID string, session *AuthSession) {
 }
 
 func (s *SessionStore) GetAuthSession(sessionID string) (*AuthSession, error) {
+	return s.getAuthSession(sessionID, "")
+}
+
+// GetAuthSessionByKind 获取指定用途的会话，用途不匹配视为会话不存在。
+func (s *SessionStore) GetAuthSessionByKind(sessionID string, kind AuthSessionKind) (*AuthSession, error) {
+	return s.getAuthSession(sessionID, kind)
+}
+
+func (s *SessionStore) getAuthSession(sessionID string, kind AuthSessionKind) (*AuthSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -56,11 +77,35 @@ func (s *SessionStore) GetAuthSession(sessionID string) (*AuthSession, error) {
 	if !exists {
 		return nil, fmt.Errorf("auth session not found")
 	}
+	// 会话用途必须匹配，防止 SSO 会话与 OTP 待验证会话被交叉兑换。
+	if kind != "" && session.Kind != kind {
+		return nil, fmt.Errorf("auth session kind mismatch")
+	}
 	// 检查是否过期
 	if time.Since(session.CreatedAt) > 5*time.Minute {
 		delete(s.session, sessionID) // 清理过期会话
 		return nil, fmt.Errorf("会话过期")
 	}
+	return session, nil
+}
+
+// ConsumeAuthSession 原子地取出并删除指定用途的会话，确保会话只能被使用一次，防止重放。
+func (s *SessionStore) ConsumeAuthSession(sessionID string, kind AuthSessionKind) (*AuthSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	session, exists := s.session[sessionID]
+	if !exists {
+		return nil, fmt.Errorf("auth session not found")
+	}
+	if session.Kind != kind {
+		return nil, fmt.Errorf("auth session kind mismatch")
+	}
+	if time.Since(session.CreatedAt) > 5*time.Minute {
+		delete(s.session, sessionID)
+		return nil, fmt.Errorf("会话过期")
+	}
+	delete(s.session, sessionID)
 	return session, nil
 }
 
@@ -177,7 +222,7 @@ func LinkAuth_otp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionData, err := SessStore.GetAuthSession(sessionID)
+	sessionData, err := SessStore.GetAuthSessionByKind(sessionID, AuthSessionKindOTPPending)
 	if err != nil {
 		http.Error(w, "Invalid session, please login again", http.StatusUnauthorized)
 		return
