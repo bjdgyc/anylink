@@ -3,7 +3,9 @@ package admin
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/bjdgyc/anylink/base"
@@ -73,6 +75,9 @@ func Login(w http.ResponseWriter, r *http.Request) {
 		Value:    tokenString,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   3600 * 3,
 	}
 	http.SetCookie(w, ck)
 
@@ -81,19 +86,17 @@ func Login(w http.ResponseWriter, r *http.Request) {
 
 func authMiddleware(next http.Handler) http.Handler {
 	fn := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
 		if r.Method == http.MethodOptions {
-			// w.WriteHeader(http.StatusOK)
 			// 正式环境不支持 OPTIONS
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 
 		route := mux.CurrentRoute(r)
-		name := route.GetName()
-		// fmt.Println("bb", r.URL.Path, name)
+		name := ""
+		if route != nil {
+			name = route.GetName()
+		}
 		if utils.InArrStr([]string{"login", "index", "static", "reset_password", "forgot_password"}, name) {
 			// 不进行鉴权
 			next.ServeHTTP(w, r)
@@ -102,6 +105,7 @@ func authMiddleware(next http.Handler) http.Handler {
 
 		// 进行登陆鉴权
 		jwtToken := r.Header.Get("Jwt")
+		tokenFromCookie := false
 		if jwtToken == "" {
 			jwtToken = r.FormValue("jwt")
 		}
@@ -109,6 +113,7 @@ func authMiddleware(next http.Handler) http.Handler {
 			cc, err := r.Cookie("jwt")
 			if err == nil {
 				jwtToken = cc.Value
+				tokenFromCookie = true
 			}
 		}
 		data, err := GetJwtData(jwtToken)
@@ -116,10 +121,47 @@ func authMiddleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+
+		// CSRF 防护：对于会改变状态的请求（非 GET/HEAD），当凭据仅由浏览器自动携带的
+		// Cookie 提供时，必须校验请求来自同源，阻止跨站表单/脚本触发敏感操作。
+		if !isSafeMethod(r.Method) && tokenFromCookie && !isSameOriginRequest(r) {
+			base.Warn("CSRF 请求被拒绝", r.Method, r.URL.Path, r.RemoteAddr)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+
 		next.ServeHTTP(w, r)
 	}
 
 	return http.HandlerFunc(fn)
+}
+
+// isSafeMethod 判断 HTTP 方法是否为只读的安全方法。
+func isSafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+// isSameOriginRequest 校验非安全请求是否来自同源。
+// 优先使用 Origin（不受 Referrer-Policy 影响），其次回退到 Referer。
+// 浏览器跨站 POST 会携带 Origin，SameSite=Strict Cookie 也不会跨站发送，
+// 这里对显式声明的来源做严格匹配；两者都缺失时视为非浏览器客户端请求而放行。
+func isSameOriginRequest(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		origin = r.Header.Get("Referer")
+	}
+	if origin == "" {
+		// 非浏览器客户端不会自动携带 Cookie，不构成 CSRF 场景
+		return true
+	}
+	if origin == "null" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 func recoverHttp(next http.Handler) http.Handler {
