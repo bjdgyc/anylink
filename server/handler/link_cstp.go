@@ -12,6 +12,19 @@ import (
 	"github.com/bjdgyc/anylink/sessdata"
 )
 
+// cstpHeaderLen 是 CSTP 数据帧固定头部长度（STF1 + 2 字节长度 + type + flag）。
+const cstpHeaderLen = 8
+
+// cstpDataLenValid 校验帧头声明的负载长度是否合法。
+// 声明长度必须落在实际接收到的字节数 n 之内，否则 pl.Data 中超出 n 的部分
+// 是 sync.Pool 复用后残留的旧数据，写回隧道会造成跨用户数据泄露。
+// n 包含头部长度；对于解压后的帧，调用方已将 n 更新为解压长度+头部长度。
+func cstpDataLenValid(dataLen uint16, n int) bool {
+	return n >= cstpHeaderLen &&
+		int(dataLen) <= n-cstpHeaderLen &&
+		cstpHeaderLen+int(dataLen) <= BufferSize
+}
+
 func LinkCstp(conn net.Conn, bufRW *bufio.ReadWriter, cSess *sessdata.ConnSession) {
 	base.Debug("LinkCstp connect ip:", cSess.IpAddr, "user:", cSess.Username, "rip:", conn.RemoteAddr())
 	defer func() {
@@ -48,6 +61,13 @@ func LinkCstp(conn net.Conn, bufRW *bufio.ReadWriter, cSess *sessdata.ConnSessio
 			return
 		}
 
+		// CSTP 帧头固定为 8 字节，过短的帧无法提供有效的类型与长度字段。
+		// pl.Data 来自 sync.Pool，未清零的残留字节不能参与解析。
+		if n < cstpHeaderLen {
+			base.Warn("recv short cstp frame", cSess.Username, cSess.IpAddr, n)
+			continue
+		}
+
 		// 限流设置
 		err = cSess.RateLimit(n, true)
 		if err != nil {
@@ -82,11 +102,13 @@ func LinkCstp(conn net.Conn, bufRW *bufio.ReadWriter, cSess *sessdata.ConnSessio
 		case 0x04:
 			base.Trace("recv LinkCstp DPD-RESP", cSess.Username, cSess.IpAddr, conn.RemoteAddr())
 		case 0x08: // decompress
-			if cSess.CstpPickCmp == nil {
+			if cSess.CstpPickCmp == nil || n <= cstpHeaderLen {
 				continue
 			}
 			dst := getByteFull()
-			nn, err := cSess.CstpPickCmp.Uncompress(pl.Data[8:], *dst)
+			// 只把实际读取到的字节交给解压器，避免池化缓冲区中超出 n 的残留数据
+			// 被当作压缩流解析。
+			nn, err := cSess.CstpPickCmp.Uncompress(pl.Data[cstpHeaderLen:n], *dst)
 			if err != nil {
 				putByte(dst)
 				base.Error("cstp decompress error", err, nn)
@@ -95,17 +117,21 @@ func LinkCstp(conn net.Conn, bufRW *bufio.ReadWriter, cSess *sessdata.ConnSessio
 			binary.BigEndian.PutUint16(pl.Data[4:6], uint16(nn))
 			pl.Data = append(pl.Data[:8], (*dst)[:nn]...)
 			putByte(dst)
+			// 解压后的实际数据长度已变为 nn，更新 n 供 fallthrough 的 DATA 分支校验，
+			// 否则会用压缩前较短的 n 误判合法的解压数据。
+			n = cstpHeaderLen + nn
 			fallthrough
 		case 0x00: // DATA
 			// 获取数据长度
 			dataLen = binary.BigEndian.Uint16(pl.Data[4:6]) // 4,5
-			// 修复 cstp 数据长度溢出报错
-			if 8+dataLen > BufferSize {
-				base.Error("recv error dataLen", cSess.Username, dataLen)
+			// 声明长度必须同时受限于缓冲区大小和实际读取字节数，
+			// 防止把 sync.Pool 中的残留数据当作有效负载写回隧道。
+			if !cstpDataLenValid(dataLen, n) {
+				base.Error("recv error dataLen", cSess.Username, dataLen, n)
 				continue
 			}
 			// 去除数据头
-			copy(pl.Data, pl.Data[8:8+dataLen])
+			copy(pl.Data, pl.Data[cstpHeaderLen:cstpHeaderLen+int(dataLen)])
 			// 更新切片长度
 			pl.Data = pl.Data[:dataLen]
 			// pl.Data = append(pl.Data[:0], pl.Data[8:8+dataLen]...)
