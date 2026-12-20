@@ -283,10 +283,17 @@ func (ds *DtlsSession) Close() {
 }
 
 func (cs *ConnSession) GetDtlsSession() *DtlsSession {
-	if cs.dSess.Load() == nil {
+	if cs == nil || cs.dSess == nil {
 		return nil
 	}
-	ds := cs.dSess.Load().(*DtlsSession)
+	v := cs.dSess.Load()
+	if v == nil {
+		return nil
+	}
+	ds, ok := v.(*DtlsSession)
+	if !ok || ds == nil {
+		return nil
+	}
 	isActive := atomic.LoadInt32(&ds.isActive)
 	if isActive > 0 {
 		return ds
@@ -448,11 +455,17 @@ func CloseSess(token string, code ...uint8) {
 	delete(sessions, token)
 	delete(dtlsIds, sess.DtlsSid)
 
-	if sess.CSess != nil {
+	// 在 sess.mux 保护下读取 CSess，避免与 NewConn / ConnSession.Close 中的写入竞争。
+	// 不可持有 sess.mux 调用 Close()，因为 Close() 内部会再次获取 sess.mux。
+	sess.mux.RLock()
+	cSess := sess.CSess
+	sess.mux.RUnlock()
+
+	if cSess != nil {
 		if len(code) > 0 {
-			sess.CSess.UserLogoutCode = code[0]
+			cSess.UserLogoutCode = code[0]
 		}
-		sess.CSess.Close()
+		cSess.Close()
 		return
 	}
 	AddUserActLogBySess(sess, code...)
@@ -466,8 +479,14 @@ func CloseCSess(token string) {
 		return
 	}
 
-	if sess.CSess != nil {
-		sess.CSess.Close()
+	// 与 CloseSess 一致：在 sess.mux 保护下读取 CSess，避免数据竞争；
+	// 取出指针后释放读锁，再调用内部会再次加锁的 Close()。
+	sess.mux.RLock()
+	cSess := sess.CSess
+	sess.mux.RUnlock()
+
+	if cSess != nil {
+		cSess.Close()
 	}
 }
 

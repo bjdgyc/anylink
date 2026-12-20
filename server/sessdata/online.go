@@ -63,61 +63,63 @@ func GetOnlineSess(search_cate string, search_text string, show_sleeper bool) []
 	defer sessMux.Unlock()
 
 	for _, v := range sessions {
-		v.mux.Lock()
-		cSess := v.CSess
-		if cSess == nil {
-			cSess = &ConnSession{}
-		}
-		// 选择需要比较的字符串
-		var compareText string
-		switch search_cate {
-		case "username":
-			compareText = v.Username
-		case "group":
-			compareText = v.Group
-		case "mac_addr":
-			compareText = v.MacAddr
-		case "ip":
-			if cSess != nil {
-				compareText = cSess.IpAddr.String()
+		// 使用闭包包裹，保证任何路径（含 panic）都能释放 v.mux，
+		// 避免锁泄漏导致全局 sessMux 永久阻塞。
+		func() {
+			v.mux.Lock()
+			defer v.mux.Unlock()
+
+			cSess := v.CSess
+			if cSess == nil {
+				cSess = &ConnSession{}
 			}
-		case "remote_addr":
-			if cSess != nil {
+			// 选择需要比较的字符串
+			var compareText string
+			switch search_cate {
+			case "username":
+				compareText = v.Username
+			case "group":
+				compareText = v.Group
+			case "mac_addr":
+				compareText = v.MacAddr
+			case "ip":
+				compareText = cSess.IpAddr.String()
+			case "remote_addr":
 				compareText = cSess.RemoteAddr
 			}
-		}
-		if search_cate != "" && !strings.Contains(compareText, search_text) {
-			v.mux.Unlock()
-			continue
-		}
+			if search_cate != "" && !strings.Contains(compareText, search_text) {
+				return
+			}
 
-		if show_sleeper || v.IsActive {
-			transportProtocol := "TCP"
-			dSess := cSess.GetDtlsSession()
-			if dSess != nil {
-				transportProtocol = "UDP"
+			if show_sleeper || v.IsActive {
+				transportProtocol := "TCP"
+				// 休眠会话的 CSess 为空壳，其 dSess 未初始化，禁止调用 GetDtlsSession。
+				if v.CSess != nil {
+					if dSess := cSess.GetDtlsSession(); dSess != nil {
+						transportProtocol = "UDP"
+					}
+				}
+				val := Online{
+					Token:             v.Token,
+					Ip:                cSess.IpAddr,
+					Username:          v.Username,
+					Group:             v.Group,
+					MacAddr:           v.MacAddr,
+					UniqueMac:         v.UniqueMac,
+					RemoteAddr:        cSess.RemoteAddr,
+					TransportProtocol: transportProtocol,
+					TunName:           cSess.IfName,
+					Mtu:               cSess.Mtu,
+					Client:            cSess.Client,
+					BandwidthUp:       utils.HumanByte(cSess.BandwidthUpPeriod.Load()) + "/s",
+					BandwidthDown:     utils.HumanByte(cSess.BandwidthDownPeriod.Load()) + "/s",
+					BandwidthUpAll:    utils.HumanByte(cSess.BandwidthUpAll.Load()),
+					BandwidthDownAll:  utils.HumanByte(cSess.BandwidthDownAll.Load()),
+					LastLogin:         v.LastLogin,
+				}
+				datas = append(datas, val)
 			}
-			val := Online{
-				Token:             v.Token,
-				Ip:                cSess.IpAddr,
-				Username:          v.Username,
-				Group:             v.Group,
-				MacAddr:           v.MacAddr,
-				UniqueMac:         v.UniqueMac,
-				RemoteAddr:        cSess.RemoteAddr,
-				TransportProtocol: transportProtocol,
-				TunName:           cSess.IfName,
-				Mtu:               cSess.Mtu,
-				Client:            cSess.Client,
-				BandwidthUp:       utils.HumanByte(cSess.BandwidthUpPeriod.Load()) + "/s",
-				BandwidthDown:     utils.HumanByte(cSess.BandwidthDownPeriod.Load()) + "/s",
-				BandwidthUpAll:    utils.HumanByte(cSess.BandwidthUpAll.Load()),
-				BandwidthDownAll:  utils.HumanByte(cSess.BandwidthDownAll.Load()),
-				LastLogin:         v.LastLogin,
-			}
-			datas = append(datas, val)
-		}
-		v.mux.Unlock()
+		}()
 	}
 	sort.Sort(&datas)
 	return datas
